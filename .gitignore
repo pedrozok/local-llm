@@ -1,0 +1,9 @@
+# Model weights and the programs setup.ps1 extracts live outside the repo,
+# but MODELS_DIR can point inside it.
+*.gguf
+*.gguf_file
+*.safetensors
+downloads/
+llama.cpp/
+qwen4-35b-a3b-dflash2/
+.DS_Store
