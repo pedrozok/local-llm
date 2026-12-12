@@ -11,6 +11,7 @@ The model is larger than the Mac's memory: Splash keeps about a third of its exp
 |---|---|
 | `setup.sh` | Installs Splash and downloads the builds both modes use, the DFlash2 draft and the n-gram table, checking each SHA-256 |
 | `serve.sh` | Starts the server with the settings below |
+| `bench.py` | Measures whichever server is running, the same way for every engine and machine ([Comparing engines](#comparing-engines)) |
 
 The models stay outside the repository (set `MODELS_DIR` for another folder than the first):
 
@@ -144,6 +145,41 @@ Low and medium each ran past the cap on two engineering calculations (counted wr
 At 64K context (`--max-context 64K`), a 56,460-token document took 3.5 minutes to read (273 tok/s), the answers came at 23 to 25 tok/s, and three facts hidden at 10%, 50% and 90% of it were all found. A follow-up question started in 1.8 s, since the document stays cached.
 
 Speed held through the 1,500-token replies, so the fanless Air did not throttle in that time. Splash is faster than llama.cpp here because it streams the experts that do not fit through a fixed store in memory, where llama.cpp relies on macOS paging the file in and out. Unsloth's automatic fit placed 11.8 GB as if the GPU had its own memory and swapped 2.8 GB; on a Mac the GPU and the CPU share the same 16 GB. nanoattention (a Zig and Metal engine) was not run: it loads the 32 GB MLX 4-bit build whole and asks for 48 GB of memory. Every build answered the same known-answer question correctly; that checks little of quality.
+
+## Comparing engines
+
+`bench.py` measures whichever server is answering on port 8080 (or `--url`), the same way for every engine. It uses the same prompts, requests and arithmetic as `windows/bench.ps1`, so the rows from every Mac and from the PC go in one table. Each row records the machine (chip, memory and macOS version). It needs only the `python3` that comes with the Command Line Tools, which Homebrew installs.
+
+| Test | What it measures |
+|---|---|
+| `prose`, `code` | Answering speed of a 300-token answer (tok/s after the first token) and the time to the first token |
+| `long` | Reading speed of an 8K-token prompt (prompt tokens over the time to the first token): what a coding agent waits on |
+
+Each test runs 3 times after one warm-up and prints the median and range. Every request starts with a unique id, so a prompt cache cannot help. The times are taken on the client, from the streamed answer. The bench turns thinking off with llama.cpp's keys. Splash needs `--extra '{"reasoning_effort":"none"}'` instead, or the table shows thinking chunks. `--temperature 0` repeats how engines usually measure their drafts, which guess predictable text best.
+
+The engines worth comparing on a Mac:
+
+| Engine | On a Mac |
+|---|---|
+| Splash (`serve.sh`) | The engine here |
+| [Strata](https://github.com/Niko1221/Strata) | Has its own Metal engine (macOS 15 or newer; it reads prompts about 10x slower before macOS 26). Its Qwen4 packs start on 16 GB: Compact (11.49 GB) on a 16 GB Mac, the larger Balanced (22.64 GB) or Ultra (28.08 GB) with more memory. On an M5 Max with 128 GB, Compact answered at 79 to 80 tok/s. Compact gives up the most quality: on Strata's test it picked the same next word as the full model 89.3% of the time, against 96.8% for Balanced and 97.6% for Ultra. That makes it closer to work mode's 2-bit build than to focus mode's 3-bit one |
+| [Betelgeuse](https://github.com/Betelgeuse-AI/Betelgeuse) | Not worth it: it has no Mac build, and on Apple Silicon it is plain llama.cpp, because its Qwen4 speedups are NVIDIA-only. llama.cpp is in Measured speeds above |
+
+With nothing else running, and `sudo purge` before each engine, as in Measured speeds, start one engine in a terminal tab, measure it from another, then stop it with Ctrl+C:
+
+```sh
+./serve.sh               # then: ./bench.py --label splash-work --csv results.csv --extra '{"reasoning_effort":"none"}'
+MODE=focus ./serve.sh    # then: ./bench.py --label splash-focus --csv results.csv --extra '{"reasoning_effort":"none"}'
+strata launch            # Qwen4-35B-A3B, then the pack it recommends; then: ./bench.py --label strata-compact --csv results.csv
+```
+
+Install Strata with its Mac app (`.dmg` from its [releases](https://github.com/Niko1221/Strata/releases/latest)), or for the terminal:
+
+```sh
+curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+```
+
+Strata also serves on port 8080, so run one engine at a time. `serve.sh` raises the GPU memory limit until the next restart, so Strata gets the same limit if `serve.sh` ran since the Mac started. Nothing here has been run with Strata on these Macs, and `bench.py` has run only against a test server. Each Mac writes its own `results.csv`; the files share one header, so they can be joined into one table.
 
 ## When something goes wrong
 

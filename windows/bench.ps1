@@ -1,5 +1,6 @@
 # Measures a running OpenAI-compatible server the same way whatever the engine
-# (llama.cpp, Betelgeuse, Strata or another), so they can be compared on this PC:
+# (llama.cpp, Betelgeuse, Strata or another), so engines and machines can be
+# compared; mac/bench.py does the same on a Mac, so rows from both fit one table:
 #   prose, code  decode speed of a 300-token answer, and time to first token
 #   long         prefill speed of an 8K-token prompt (what coding agents wait on)
 # Every request starts with a unique id, so a prompt cache cannot help.
@@ -105,7 +106,15 @@ function Invoke-Bench([string]$Prompt, [int]$Max) {
     }
 }
 
+# The GPU and the RAM, so CSV rows from different machines can be told apart.
+$machine = try {
+    $gpu = (nvidia-smi --query-gpu=name --format=csv,noheader | Select-Object -First 1).Trim()
+    $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+    "$gpu, $ram GB"
+} catch { [Environment]::MachineName }
+
 Write-Host "Model $Model at $Url, temperature $Temperature, $Runs runs per test after one warm-up"
+Write-Host $machine
 $null = Invoke-Bench $prompts.prose 32
 $rows = foreach ($t in $Tests) {
     if (-not $prompts.ContainsKey($t)) { throw "Tests must be prose, code or long." }
@@ -124,6 +133,7 @@ $rows = foreach ($t in $Tests) {
     $prefill = @($rs | Where-Object { $_.PromptTokens -gt 0 } | ForEach-Object { $_.PromptTokens / $_.Ttft })
     [pscustomobject]@{
         Label          = $Label
+        Machine        = $machine
         Temperature    = $Temperature
         Test           = $t
         Runs           = $Runs

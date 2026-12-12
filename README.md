@@ -124,6 +124,8 @@ On the 16 GB Mac, with the same 3-bit model and thinking off:
 | Unsloth Studio | 4.3 tokens/s | 4.2 tokens/s |
 | oMLX | 2.8 tokens/s | |
 
+To compare engines on your own machines, each platform has a benchmark that measures any OpenAI-compatible server the same way, with the same prompts, so the results from every Mac and the PC go in one table: [mac/README.md](mac/README.md#comparing-engines) (Splash against Strata) and [windows/README.md](windows/README.md#comparing-engines) (llama.cpp against Betelgeuse and Strata).
+
 For model quality, Artificial Analysis rates Qwen4-35B-A3B at 25 on its Intelligence Index with full thinking, close to OpenAI's GPT-6 Luna (23 to 28) and below Claude Haiku 5.5 (37).
 
 ## Sources

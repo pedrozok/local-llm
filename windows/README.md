@@ -199,4 +199,6 @@ Each test runs 3 times after one warm-up and prints the median and range; every 
 
 Thinking is turned off with llama.cpp's keys for this template. Thinking does not change the speed, but it spends the answer's 300 tokens on thinking; the table counts the thinking chunks, and an engine that wants other fields gets them with `-Extra`, for example `-Extra '{"reasoning_effort":"none"}'`. `-Thinking` leaves thinking on. Only the speed is measured, not the answers.
 
+Each row records the machine (GPU and RAM). `mac/bench.py` does the same on the Macs with the same prompts, so the CSV files from every machine share one header and can be joined into one table.
+
 The script has run against a test server on Linux only, under PowerShell 7, not yet on this PC.
