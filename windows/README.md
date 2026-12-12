@@ -8,6 +8,7 @@ The model is too big for the GPU's 12 GB. The GPU holds the parts every token us
 |---|---|
 | `setup.ps1` | Installs llama.cpp b13077 (CUDA 13.5 build) and downloads one build and the n-gram table, checking each SHA-256 |
 | `serve.ps1` | Starts the server with the settings below |
+| `bench.ps1` | Measures whichever server is running, the same way for every engine ([Comparing engines](#comparing-engines)) |
 
 Both scripts keep everything large outside the repository, in `C:\models\qwen4` (set `$env:MODELS_DIR` for another folder):
 
@@ -33,6 +34,21 @@ Expected speed is roughly 40 to 60 tok/s. That is an estimate, not a measurement
 ## Alternative: Unsloth Desktop
 
 The scripts here are the main route. Unsloth's own app runs the same llama.cpp underneath with automatic settings, and has web search and code execution built in. On the 16 GB Mac its automatic setup ran at 4 to 6 tok/s against 26 to 36 for Splash, because it treats the Mac's shared memory as separate GPU memory; on this PC the memory really is separate, so it may do better. Install it with `winget install --id UnslothAI.Unsloth -e`, download `unsloth/Qwen4-35B-A3B-GGUF` UD-IQ4_XS in its model hub, and chat in the app, or serve an API with `unsloth run --model unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS`. Not tested on this PC either; the scripts here are the hand-tuned route.
+
+## Alternative: Strata
+
+[Strata](https://github.com/Niko1221/Strata) (MIT) is an engine built for MoE models on cards too small to hold them, and it runs on Windows 10 and 11 with an RTX 20 to 50 series card. Its developer works on a 12 GB RTX 5070. It has three packs of its own for Qwen4-35B-A3B: Compact (11.49 GB) for a 12 GB card, Balanced (22.64 GB) for 24 GB and Ultra (28.08 GB) for 32 GB. It also runs Unsloth's UD-Q4_K_XL, UD-IQ4_XS and UD-IQ3_XXS builds.
+
+Install it with its Windows installer (`Strata-0.2.29-windows-x64-setup.exe` from its [releases](https://github.com/Niko1221/Strata/releases/latest); no administrator rights needed), or for the terminal:
+
+```powershell
+irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+strata launch           # in a new terminal: pick the model, the context and where to store it
+```
+
+On first start it downloads the engine for the card; its CUDA 13 engine needs NVIDIA driver 580 or newer. It serves on `http://127.0.0.1:8080` by default, the same port as `serve.ps1`, so run one at a time. `strata launch --plan` shows what it would download before it does.
+
+The one Qwen4 measurement on this card in [Strata's community benchmarks](https://github.com/Niko1221/Strata/blob/main/docs/bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md) gave 21 tok/s answering and read a 16K prompt at 728 tok/s. That PC had 126 GB of RAM and ran a third-party Ultra file at 262K context, the wrong pack for the card: Strata itself recommended Compact there, and Compact was not measured. Strata has not been tried on this PC; [Comparing engines](#comparing-engines) shows how to measure it against llama.cpp.
 
 ## Requirements
 
@@ -129,6 +145,26 @@ Two things learned on the Mac: keeping the table on the SSD (`-ot`) turned off l
 With your usual apps open (WSL, Docker, browser):
 
 1. Start `.\serve.ps1`. If it starts, raise `-Cache` by 500 and start again, until it fails with out of memory; keep the last that started and leaves about 1 GB free in `nvidia-smi` while answering.
-2. With that cache, measure the speed of a 300-token answer on prose and on code (the server log prints the tokens per second of each request), and watch Task Manager's memory while it answers.
+2. With that cache, measure the speed with `.\bench.ps1` (below), and watch Task Manager's memory while it answers.
 3. If memory runs short, try UD-IQ3_XXS, then the fixed split (`-CpuMoe 28`, lowered by 2 until the GPU runs out of memory), and compare.
 4. Write the best cache size or split into `serve.ps1`, and the measured speeds into this README, and commit both.
+
+## Comparing engines
+
+`bench.ps1` measures whichever server is answering on port 8080 (or `-Url`), the same way for every engine, so llama.cpp, Strata or any other OpenAI-compatible server can be compared on this PC. Start one engine, measure it, stop it, then the next:
+
+```powershell
+.\serve.ps1                                       # in one window
+.\bench.ps1 -Label llama.cpp -Csv results.csv     # in another
+```
+
+| Test | What it measures |
+|---|---|
+| `prose`, `code` | Answering speed of a 300-token answer (tok/s after the first token) and the time to the first token |
+| `long` | Reading speed of an 8K-token prompt (prompt tokens over the time to the first token): what a coding agent waits on |
+
+Each test runs 3 times after one warm-up and prints the median and range; every request starts with a unique id, so a prompt cache cannot help. The times are taken on the client, from the streamed answer, so every engine is timed the same way; `ServerTokS` is the engine's own figure, where it reports one. Sampling is Unsloth's for thinking off (temperature 0.7, top-p 0.8).
+
+Thinking is turned off with llama.cpp's keys for this template. Thinking does not change the speed, but it spends the answer's 300 tokens on thinking; the table counts the thinking chunks, and an engine that wants other fields gets them with `-Extra`, for example `-Extra '{"reasoning_effort":"none"}'`. `-Thinking` leaves thinking on. Only the speed is measured, not the answers.
+
+The script has run against a test server on Linux only, under PowerShell 7, not yet on this PC.
