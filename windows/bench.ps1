@@ -1,5 +1,5 @@
 # Measures a running OpenAI-compatible server the same way whatever the engine
-# (llama.cpp, Strata or another), so engines can be compared on this PC:
+# (llama.cpp, Betelgeuse, Strata or another), so they can be compared on this PC:
 #   prose, code  decode speed of a 300-token answer, and time to first token
 #   long         prefill speed of an 8K-token prompt (what coding agents wait on)
 # Every request starts with a unique id, so a prompt cache cannot help.
@@ -10,6 +10,8 @@
 #   .\bench.ps1 -Label strata -Csv results.csv    also append the medians to a CSV
 #   .\bench.ps1 -Tests prose,code -Runs 5         fewer tests, more runs
 #   .\bench.ps1 -Extra '{"reasoning_effort":"none"}'   fields an engine needs
+#   .\bench.ps1 -Temperature 0                   greedy, as engines' own benchmarks
+#                                                 often are (drafts guess it best)
 param(
     [string]$Url = "http://127.0.0.1:8080/v1",
     [string]$Model = "",
@@ -17,6 +19,7 @@ param(
     [int]$Runs = 3,
     [int]$Tokens = 300,
     [int]$LongLines = 400,
+    [double]$Temperature = 0.7,
     [switch]$Thinking,
     [string]$Extra = "",
     [string]$Label = "",
@@ -50,7 +53,7 @@ function Invoke-Bench([string]$Prompt, [int]$Max) {
         model          = $Model
         messages       = @(@{ role = "user"; content = "Request $([guid]::NewGuid()).`n$Prompt" })
         max_tokens     = $Max
-        temperature    = 0.7
+        temperature    = $Temperature
         top_p          = 0.8
         stream         = $true
         stream_options = @{ include_usage = $true }
@@ -102,7 +105,7 @@ function Invoke-Bench([string]$Prompt, [int]$Max) {
     }
 }
 
-Write-Host "Model $Model at $Url, $Runs runs per test after one warm-up"
+Write-Host "Model $Model at $Url, temperature $Temperature, $Runs runs per test after one warm-up"
 $null = Invoke-Bench $prompts.prose 32
 $rows = foreach ($t in $Tests) {
     if (-not $prompts.ContainsKey($t)) { throw "Tests must be prose, code or long." }
@@ -121,6 +124,7 @@ $rows = foreach ($t in $Tests) {
     $prefill = @($rs | Where-Object { $_.PromptTokens -gt 0 } | ForEach-Object { $_.PromptTokens / $_.Ttft })
     [pscustomobject]@{
         Label          = $Label
+        Temperature    = $Temperature
         Test           = $t
         Runs           = $Runs
         PromptTokens   = [int](Get-Median @($rs | ForEach-Object { $_.PromptTokens }))

@@ -5,5 +5,6 @@
 *.safetensors
 downloads/
 llama.cpp/
+betelgeuse-*/
 qwen4-35b-a3b-dflash2/
 .DS_Store

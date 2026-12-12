@@ -9,14 +9,16 @@ The model is too big for the GPU's 12 GB. The GPU holds the parts every token us
 | `setup.ps1` | Installs llama.cpp b13077 (CUDA 13.5 build) and downloads one build and the n-gram table, checking each SHA-256 |
 | `serve.ps1` | Starts the server with the settings below |
 | `bench.ps1` | Measures whichever server is running, the same way for every engine ([Comparing engines](#comparing-engines)) |
+| `betelgeuse.ps1` | Installs Betelgeuse and its draft model on first run, then starts it on the same files ([Alternative: Betelgeuse](#alternative-betelgeuse)) |
 
-Both scripts keep everything large outside the repository, in `C:\models\qwen4` (set `$env:MODELS_DIR` for another folder):
+The scripts keep everything large outside the repository, in `C:\models\qwen4` (set `$env:MODELS_DIR` for another folder):
 
 | In `C:\models\qwen4` | What it is |
 |---|---|
 | `llama.cpp\` | The llama.cpp programs, which `setup.ps1` extracts |
-| `downloads\` | The llama.cpp zips, kept so a rerun can check them |
+| `downloads\` | The llama.cpp and Betelgeuse zips, kept so a rerun can check them |
 | `Qwen4-35B-A3B-<build>-0000N-of-00002.gguf` | The model: a core file per build, plus the n-gram table shared by every build |
+| `betelgeuse-0.10.0-cuda13\`, `Qwen4-35B-A3B-DFlash2-MXFP4.gguf` | Betelgeuse and its draft model, which `betelgeuse.ps1` downloads |
 
 ## Builds
 
@@ -49,6 +51,33 @@ strata launch           # in a new terminal: pick the model, the context and whe
 On first start it downloads the engine for the card; its CUDA 13 engine needs NVIDIA driver 580 or newer. It serves on `http://127.0.0.1:8080` by default, the same port as `serve.ps1`, so run one at a time. `strata launch --plan` shows what it would download before it does.
 
 The one Qwen4 measurement on this card in [Strata's community benchmarks](https://github.com/Niko1221/Strata/blob/main/docs/bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md) gave 21 tok/s answering and read a 16K prompt at 728 tok/s. That PC had 126 GB of RAM and ran a third-party Ultra file at 262K context, the wrong pack for the card: Strata itself recommended Compact there, and Compact was not measured. Strata has not been tried on this PC; [Comparing engines](#comparing-engines) shows how to measure it against llama.cpp.
+
+## Alternative: Betelgeuse
+
+[Betelgeuse](https://github.com/Betelgeuse-AI/Betelgeuse) is a fork of llama.cpp tuned for 12 GB cards; version 0.10.0 added Qwen4-35B-A3B. It recommends UD-IQ4_XS, the default build here, so it runs on the files `setup.ps1` downloaded, plus Sagittarius-A, its 212 MB DFlash2 draft model, which guesses up to 7 tokens ahead for the model to check in one pass.
+
+Its developer measured on an RTX 3060 12 GB with an i5-12400 and 16 GB of single-channel DDR4, on Linux, with UD-IQ4_XS and ISTA-DASLab's GSQ-RCO IQ3_XXS:
+
+| | Speed |
+|---|---|
+| No draft | 63 to 69 tok/s |
+| With the draft, prose | 105 to 149 tok/s |
+| With the draft, code, at its peak | 151 to 195 tok/s |
+| Reading a 16K-token prompt | about 2,300 tok/s |
+
+Its pages disagree on which build gave the top figures, so they are given here as ranges. Those runs used a 4K context and temperature 0, where a draft guesses best: on the coding test 110 of its 112 guesses were right. On a chat with thinking on, 393 of 559 were, at 98.9 tok/s. Its long-context mode is validated for 512K tokens of capacity, with generation checked up to 64K.
+
+Windows is not where it was measured. Its Windows builds target RTX 30 cards (SM86) only, and its developer has compiled them but never run them on a GPU; its installer refuses other cards. The builds also carry PTX, which the driver compiles for the RTX 5070 on first use, so they should run here, but without kernels made for this card. The first start and the first answers can take minutes while that compiles. A build from source with `-DCMAKE_CUDA_ARCHITECTURES=120` would have those kernels; it needs Visual Studio and the CUDA Toolkit.
+
+`betelgeuse.ps1` downloads Betelgeuse 0.10.0 into `C:\models\qwen4` on its first run (the CUDA 13.5 build from driver 620, else the CUDA 12.4 one) with the draft model, checking each SHA-256. It then starts `bel-server` with the developer's settings for a 12 GB card, at 32K tokens of context and 8 threads:
+
+```powershell
+.\betelgeuse.ps1                  # with the draft
+.\betelgeuse.ps1 -NoDraft         # without, to see what the draft adds
+.\betelgeuse.ps1 -Cache 2300      # a smaller expert cache, if it runs out of GPU memory
+```
+
+Those settings were made on a Linux machine with no desktop on the card. Windows keeps part of the card for the desktop, so if the start fails with out of memory, lower `-Cache` by 250. If it starts, try 250 more. It serves on port 8080 with the same model name as `serve.ps1`, so run one at a time. The script has only been checked with a stand-in for the server; none of it has run on this PC.
 
 ## Requirements
 
@@ -151,11 +180,14 @@ With your usual apps open (WSL, Docker, browser):
 
 ## Comparing engines
 
-`bench.ps1` measures whichever server is answering on port 8080 (or `-Url`), the same way for every engine, so llama.cpp, Strata or any other OpenAI-compatible server can be compared on this PC. Start one engine, measure it, stop it, then the next:
+`bench.ps1` measures whichever server is answering on port 8080 (or `-Url`), the same way for every engine, so llama.cpp, Betelgeuse, Strata or any other OpenAI-compatible server can be compared on this PC. Start one engine in one window, measure it from another, stop it with Ctrl+C, then start the next:
 
 ```powershell
-.\serve.ps1                                       # in one window
-.\bench.ps1 -Label llama.cpp -Csv results.csv     # in another
+.\serve.ps1                       # then: .\bench.ps1 -Label llama.cpp -Csv results.csv
+.\betelgeuse.ps1 -NoDraft         # then: .\bench.ps1 -Label betelgeuse-nodraft -Csv results.csv
+.\betelgeuse.ps1                  # then: .\bench.ps1 -Label betelgeuse -Csv results.csv
+                                  #  and: .\bench.ps1 -Label betelgeuse -Csv results.csv -Temperature 0
+strata launch                     # then: .\bench.ps1 -Label strata-compact -Csv results.csv
 ```
 
 | Test | What it measures |
@@ -163,7 +195,7 @@ With your usual apps open (WSL, Docker, browser):
 | `prose`, `code` | Answering speed of a 300-token answer (tok/s after the first token) and the time to the first token |
 | `long` | Reading speed of an 8K-token prompt (prompt tokens over the time to the first token): what a coding agent waits on |
 
-Each test runs 3 times after one warm-up and prints the median and range; every request starts with a unique id, so a prompt cache cannot help. The times are taken on the client, from the streamed answer, so every engine is timed the same way; `ServerTokS` is the engine's own figure, where it reports one. Sampling is Unsloth's for thinking off (temperature 0.7, top-p 0.8).
+Each test runs 3 times after one warm-up and prints the median and range; every request starts with a unique id, so a prompt cache cannot help. The times are taken on the client, from the streamed answer, so every engine is timed the same way; `ServerTokS` is the engine's own figure, where it reports one. Sampling is Unsloth's for thinking off (temperature 0.7, top-p 0.8). `-Temperature 0` repeats how Betelgeuse measured its draft. The gap between the two runs shows how much a draft's speed depends on predictable text, and `serve.ps1`'s own MTP draft is affected the same way.
 
 Thinking is turned off with llama.cpp's keys for this template. Thinking does not change the speed, but it spends the answer's 300 tokens on thinking; the table counts the thinking chunks, and an engine that wants other fields gets them with `-Extra`, for example `-Extra '{"reasoning_effort":"none"}'`. `-Thinking` leaves thinking on. Only the speed is measured, not the answers.
 
