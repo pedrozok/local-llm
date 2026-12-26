@@ -1,0 +1,451 @@
+#!/bin/sh
+# Installs and serves the local models listed in catalog.json on an Apple
+# Silicon Mac. ./llm help lists the commands.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+catalog=${LLM_CATALOG:-$here/catalog.json}
+models_dir=${MODELS_DIR:-$HOME/models}
+data_dir=${DATA_DIR:-$HOME/Library/Application Support/local-llm}
+hf=${HF_ENDPOINT:-https://huggingface.co}
+tab=$(printf '\t')
+
+usage() {
+  cat <<'EOF'
+Usage: ./llm COMMAND [options]
+
+Commands:
+  list                      the models, what suits this Mac and what is installed
+  setup MODEL[:BUILD]       install the model's engine and files
+  serve MODEL[:BUILD]       start the model's server; Ctrl+C stops it
+  mirror DEST [MODEL...]    copy the catalog's files, engines and this repository
+                            to DEST, e.g. a folder on an external drive
+  verify [MODEL...]         check installed files against their checksums
+
+Options:
+  --models-dir DIR   model files (default: $MODELS_DIR, else ~/models)
+  --data-dir DIR     engines, caches and logs (default: $DATA_DIR, else
+                     ~/Library/Application Support/local-llm)
+  --from DIR         setup, mirror: copy from a folder made by mirror first
+  --offline          setup, mirror: never download
+  --mode MODE        work (default) or focus
+  --machine NAME     mac16 or mac24 (default: from this Mac's memory)
+  --context TOKENS   serve: context size, e.g. 32K (default: 64K)
+  --port PORT        serve: port (default: 8080)
+  --lan              serve: listen on the network, with an API key
+  --dry-run          serve: print the command instead of running it
+  -- ARGS            serve: pass the rest to the engine
+EOF
+}
+
+die() { echo "llm: $*" >&2; exit 1; }
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+from= offline= mode=work machine= context=64K port=8080 lan= dry=
+first= rest=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --models-dir) models_dir=${2:?--models-dir needs a folder}; shift ;;
+    --data-dir) data_dir=${2:?--data-dir needs a folder}; shift ;;
+    --from) from=${2:?--from needs a folder}; shift ;;
+    --offline) offline=1 ;;
+    --mode) mode=${2:?--mode needs work or focus}; shift ;;
+    --machine) machine=${2:?--machine needs mac16 or mac24}; shift ;;
+    --context) context=${2:?--context needs a size}; shift ;;
+    --port) port=${2:?--port needs a number}; shift ;;
+    --lan) lan=1 ;;
+    --dry-run) dry=1 ;;
+    --) shift; break ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option $1 (./llm help lists them)" ;;
+    *) if [ -z "$first" ]; then first=$1; else rest="$rest $1"; fi ;;
+  esac
+  shift
+done
+
+[ -f "$catalog" ] || die "no catalog at $catalog"
+ledger=$data_dir/verified.tsv
+mem_mb=$(( $(sysctl -n hw.memsize) / 1048576 ))
+if [ -z "$machine" ]; then
+  if [ "$mem_mb" -le 16384 ]; then machine=mac16; else machine=mac24; fi
+fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/llm.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+cget() { plutil -extract "$1" raw -o - "$catalog" 2>/dev/null; }
+
+# Every file of the catalog, one line each: model, build, repo, path, size, sha256.
+plutil -extract files xml1 -o - "$catalog" | awk '
+  /<key>/ { k = $0; gsub(/.*<key>|<\/key>.*/, "", k); next }
+  /<(string|integer)>/ {
+    v = $0; gsub(/.*<(string|integer)>|<\/(string|integer)>.*/, "", v)
+    gsub(/&lt;/, "<", v); gsub(/&gt;/, ">", v); gsub(/&amp;/, "\\&", v)
+    f[k] = v; next }
+  /<\/dict>/ { print f["model"] "\t" f["build"] "\t" f["repo"] "\t" f["path"] "\t" f["size"] "\t" f["sha256"]; split("", f) }
+' > "$tmp/files"
+
+gb() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1e9 }'; }
+size_of() { stat -Lf %z "$1" 2>/dev/null || echo -1; }
+mtime_of() { stat -Lf %m "$1"; }
+
+model_index() {
+  n=$(cget models) i=0
+  while [ "$i" -lt "$n" ]; do
+    [ "$(cget "models.$i.id")" = "$1" ] && { echo "$i"; return; }
+    i=$((i + 1))
+  done
+  die "no model '$1' in the catalog (./llm list shows them)"
+}
+
+# Sets build and profile args (in $tmp/profile-args) for model index $1
+# and an optional build $2, from the profile for this machine and mode.
+resolve() {
+  m=$1 want_build=$2 p= n=$(cget "models.$1.profiles") i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ "$(cget "models.$m.profiles.$i.machine")" = "$machine" ] &&
+       [ "$(cget "models.$m.profiles.$i.mode")" = "$mode" ]; then p=$i; break; fi
+    i=$((i + 1))
+  done
+  : > "$tmp/profile-args"
+  if [ -n "$p" ]; then
+    build=$(cget "models.$m.profiles.$p.build")
+    # The profile's flags are tuned for its own build only.
+    if [ -z "$want_build" ] || [ "$want_build" = "$build" ]; then
+      list_args "models.$m.profiles.$p.args" > "$tmp/profile-args"
+    fi
+  elif [ -z "$want_build" ]; then
+    die "$(cget "models.$m.id") has no $mode profile for $machine: name a build, e.g. $(cget "models.$m.id"):$(awk -F"$tab" -v id="$(cget "models.$m.id")" '$1 == id && $2 !~ /draft/ { print $2; exit }' "$tmp/files")"
+  fi
+  [ -n "$want_build" ] && build=$want_build
+  awk -F"$tab" -v id="$id" -v b="$build" '$1 == id && $2 == b { found = 1 } END { exit !found }' "$tmp/files" ||
+    die "$id has no build $build (./llm list shows them)"
+}
+
+list_args() {
+  n=$(cget "$1") i=0
+  while [ "$i" -lt "${n:-0}" ]; do cget "$1.$i"; i=$((i + 1)); done
+}
+
+# The lines of $tmp/files of model $1's builds $2 and, if given, $3.
+needed() {
+  awk -F"$tab" -v id="$1" -v b="$2" -v d="${3:-$2}" '$1 == id && ($2 == b || $2 == d)' "$tmp/files"
+}
+
+verified() {
+  [ -f "$ledger" ] &&
+    grep -qxF "$1$tab$(size_of "$1")$tab$(mtime_of "$1")$tab$2" "$ledger"
+}
+
+check_sum() {
+  echo "Checking $(basename "$1")..."
+  [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$2" ] || return 1
+  mkdir -p "$data_dir"
+  printf '%s\t%s\t%s\t%s\n' "$1" "$(size_of "$1")" "$(mtime_of "$1")" "$2" >> "$ledger"
+}
+
+fetch() {
+  url=$1 dest=$2 tries=0
+  [ -z "$offline" ] || die "$(basename "$dest") is not available locally and --offline is set"
+  echo "Downloading $(basename "$dest")..."
+  # Downloads sometimes stall without dropping the connection, so a transfer
+  # under 1 MB/s for 30 s is restarted from where it stopped.
+  until curl -fL -C - --speed-limit 1000000 --speed-time 30 -o "$dest" "$url"; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 20 ] || die "download of $url kept failing"
+    echo "Resuming $(basename "$dest")..."
+    sleep 2
+  done
+}
+
+# A local file with the content of sha256 $1 and size $2: another catalog path
+# under the models folder, or any catalog path in the --from folder.
+find_copy() {
+  awk -F"$tab" -v s="$1" '$6 == s { print $3 "/" $4 }' "$tmp/files" | sort -u > "$tmp/same"
+  while IFS= read -r rp; do
+    for c in "$models_dir/$rp" ${from:+"$from/Models/$rp"}; do
+      [ "$c" != "$3" ] && [ -f "$c" ] && [ "$(size_of "$c")" = "$2" ] && { echo "$c"; return; }
+    done
+  done < "$tmp/same"
+  return 0
+}
+
+# Puts repo/path with its size and sha256 under root, from a local copy if
+# there is one, else from Hugging Face, and checks it.
+place() {
+  root=$1 repo=$2 path=$3 size=$4 sha=$5 dest=$1/$2/$3
+  if [ "$(size_of "$dest")" = "$size" ]; then
+    verified "$dest" "$sha" && return
+    check_sum "$dest" "$sha" && return
+    echo "$dest does not match its checksum; fetching it again."
+    rm -f "$dest"
+  elif [ "$(size_of "$dest")" -gt "$size" ]; then
+    rm -f "$dest"
+  fi
+  mkdir -p "$(dirname "$dest")"
+  src=$(find_copy "$sha" "$size" "$dest")
+  if [ -n "$src" ]; then
+    echo "Copying $(basename "$dest") from $(dirname "$src")..."
+    # A clone costs no space on APFS; across volumes it is a plain copy.
+    cp -c "$src" "$dest.part" 2>/dev/null || cp -X "$src" "$dest.part"
+    mv "$dest.part" "$dest"
+  else
+    fetch "$hf/$repo/resolve/main/$path" "$dest"
+  fi
+  check_sum "$dest" "$sha" || die "$dest does not match its checksum: delete it and run this again"
+}
+
+engine_line() {  # id, os -> version, url, size, sha256 of each archive
+  n=$(cget engines) i=0
+  while [ "$i" -lt "$n" ]; do
+    if [ "$(cget "engines.$i.id")" = "$1" ] && [ "$(cget "engines.$i.os")" = "$2" ]; then
+      printf '%s\t%s\t%s\t%s\n' "$(cget "engines.$i.version")" "$(cget "engines.$i.url")" "$(cget "engines.$i.size")" "$(cget "engines.$i.sha256")"
+    fi
+    i=$((i + 1))
+  done
+}
+
+engine_dir() { echo "$data_dir/engines/splash-$(engine_line splash mac | cut -f1)"; }
+
+install_engine() {
+  dir=$(engine_dir)
+  [ -f "$dir/install/launcher.py" ] && return
+  engine_line splash mac > "$tmp/engine"
+  IFS="$tab" read -r ver url size sha < "$tmp/engine"
+  name=${url##*/} archive=$data_dir/downloads/$name
+  mkdir -p "$data_dir/downloads" "$dir"
+  if [ "$(size_of "$archive")" != "$size" ]; then
+    if [ -n "$from" ] && [ -f "$from/Engines/splash/$ver/$name" ]; then
+      cp -X "$from/Engines/splash/$ver/$name" "$archive"
+    else
+      fetch "$url" "$archive"
+    fi
+  fi
+  check_sum "$archive" "$sha" || { rm -f "$archive"; die "$name does not match its checksum; run setup again"; }
+  echo "Installing splash $ver in $dir"
+  tar -xzf "$archive" -C "$dir" --strip-components 1
+  rm -f "$archive"
+}
+
+parse_spec() {  # MODEL[:BUILD] -> id, want
+  [ -n "$1" ] || die "name a model (./llm list shows them)"
+  id=${1%%:*} want=
+  case $1 in *:*) want=${1#*:} ;; esac
+}
+
+cmd_list() {
+  n=$(cget models) m=0
+  echo "This Mac: $machine ($((mem_mb / 1024)) GB). Models in $models_dir"
+  while [ "$m" -lt "$n" ]; do
+    id=$(cget "models.$m.id")
+    echo
+    echo "$id - $(cget "models.$m.name") ($(cget "models.$m.license"))"
+    echo "  $(cget "models.$m.about")"
+    p=0 shown= pn=$(cget "models.$m.profiles")
+    while [ "$p" -lt "$pn" ]; do
+      if [ "$(cget "models.$m.profiles.$p.machine")" = "$machine" ]; then
+        t=; [ "$(cget "models.$m.profiles.$p.tested")" = true ] || t=", untested"
+        echo "  $(cget "models.$m.profiles.$p.mode") mode: $(cget "models.$m.profiles.$p.build") with $(cget "models.$m.profiles.$p.engine")$t"
+        shown=1
+      fi
+      p=$((p + 1))
+    done
+    [ -n "$shown" ] || echo "  no profile for this Mac"
+    awk -F"$tab" -v id="$id" '$1 == id && $2 !~ /-draft$/ && !s[$2]++ { print $2 }' "$tmp/files" | while IFS= read -r b; do
+      total=0 have=yes
+      while IFS="$tab" read -r _ _ repo path size _; do
+        total=$((total + size))
+        [ "$(size_of "$models_dir/$repo/$path")" = "$size" ] || have=
+      done <<EOF
+$(awk -F"$tab" -v id="$id" -v b="$b" '$1 == id && $2 == b' "$tmp/files")
+EOF
+      printf '  %-12s %9s%s\n' "$b" "$(gb "$total")" "${have:+  installed}"
+    done
+    m=$((m + 1))
+  done
+}
+
+cmd_setup() {
+  parse_spec "$first"
+  m=$(model_index "$id")
+  resolve "$m" "$want"
+  echo "$id $build, into $models_dir"
+  install_engine
+  needed "$id" "$build" splash-draft | while IFS="$tab" read -r _ _ repo path size sha; do
+    place "$models_dir" "$repo" "$path" "$size" "$sha"
+  done
+  echo
+  echo "Ready: ./llm serve $id${want:+:$want}"
+}
+
+# The path the engine loads: the first GGUF file of the build (the others of a
+# split are found beside it), or the folder of a safetensors build.
+model_path() {
+  first_gguf=$(needed "$1" "$2" | awk -F"$tab" '$4 ~ /\.gguf$/ { print $3 "/" $4 }' | sort | head -1)
+  if [ -n "$first_gguf" ]; then
+    echo "$models_dir/$first_gguf"
+  else
+    rp=$(needed "$1" "$2" | awk -F"$tab" '{ print $3 "/" $4; exit }')
+    dirname "$models_dir/$rp"
+  fi
+}
+
+api_key() {
+  if [ -n "${LLM_API_KEY:-}" ]; then echo "$LLM_API_KEY"; return; fi
+  keyfile=$data_dir/api-key
+  if [ ! -s "$keyfile" ]; then
+    mkdir -p "$data_dir"
+    (umask 077; od -An -tx1 -N24 /dev/urandom | tr -d ' \n' > "$keyfile")
+  fi
+  cat "$keyfile"
+}
+
+cmd_serve() {
+  parse_spec "$first"
+  m=$(model_index "$id")
+  resolve "$m" "$want"
+  missing=$(needed "$id" "$build" splash-draft | while IFS="$tab" read -r _ _ repo path size _; do
+    [ "$(size_of "$models_dir/$repo/$path")" = "$size" ] || echo "$repo/$path"
+  done)
+  [ -n "$dry" ] || [ -z "$missing" ] || die "$(echo "$missing" | head -1) is missing in $models_dir: run ./llm setup $first with the same --models-dir"
+  [ -n "$dry" ] || [ -f "$(engine_dir)/install/launcher.py" ] || die "the engine is not installed: run ./llm setup $first"
+  served=$(cget "models.$m.served")
+  host=127.0.0.1
+  if [ -n "$lan" ]; then
+    host=0.0.0.0 key=$(api_key)
+    lan_name=$(scutil --get LocalHostName 2>/dev/null || hostname -s).local
+  fi
+
+  limit=$((mem_mb - 3072))
+  if [ -z "$dry" ] && [ "$(sysctl -n iogpu.wired_limit_mb)" != "$limit" ]; then
+    # macOS lets the GPU wire about two thirds of the memory by default and
+    # resets the limit at every boot; the models here need more of it.
+    echo "Raising the GPU memory limit to $limit MB (macOS asks for your password once per boot)."
+    sudo sysctl iogpu.wired_limit_mb=$limit >/dev/null ||
+      echo "Could not raise the GPU memory limit; the engine may refuse its memory budget."
+  fi
+
+  model=$(model_path "$id" "$build")
+  list_args "models.$m.splash.args" > "$tmp/model-args"
+  draft=$(needed "$id" splash-draft | awk -F"$tab" '{ print $3 "/" $4; exit }')
+  set -- --model "local/$served" --model-dir "$model" \
+    --draft-model "$(dirname "$models_dir/$draft")" \
+    --served-model-name "$served" --announce-served-name \
+    --host "$host" --port "$port" --max-context "$context" "$@"
+  if [ -n "$lan" ]; then
+    set -- --api-key "$key" --allowed-host "$lan_name" "$@"
+  fi
+  # Catalog and profile flags go before the user's, so the user's override them.
+  extra=$#
+  while IFS= read -r a; do set -- "$@" "$a"; done < "$tmp/model-args"
+  while IFS= read -r a; do set -- "$@" "$a"; done < "$tmp/profile-args"
+  i=0
+  while [ "$i" -lt "$extra" ]; do a=$1; shift; set -- "$@" "$a"; i=$((i + 1)); done
+  dir=$(engine_dir) prog=$dir/python/bin/python3
+  set -- -s -u "$dir/install/launcher.py" serve "$@"
+
+  echo "$id $build ($mode mode on $machine) at http://$host:$port/v1, model name $served"
+  if [ -n "$lan" ]; then
+    echo "On the network: http://$lan_name:$port/v1 with API key $key"
+  fi
+  if [ -n "$dry" ]; then
+    printf '%s' "$prog"; printf ' %s' "$@"; echo
+    return
+  fi
+  rm -rf "$tmp"
+  export SPLASH_DATA_DIR="$data_dir/splash" PYTHONDONTWRITEBYTECODE=1
+  exec "$prog" "$@"
+}
+
+cmd_verify() {
+  ids=${first:+$first$rest}
+  [ -n "$ids" ] || ids=$(cut -f1 "$tmp/files" | sort -u)
+  bad=0
+  for id in $ids; do
+    awk -F"$tab" -v id="$id" '$1 == id { print $3 "\t" $4 "\t" $5 "\t" $6 }' "$tmp/files" > "$tmp/v"
+    [ -s "$tmp/v" ] || die "no model '$id' in the catalog"
+    while IFS="$tab" read -r repo path size sha; do
+      f=$models_dir/$repo/$path
+      [ -f "$f" ] || continue
+      if [ "$(size_of "$f")" = "$size" ] && check_sum "$f" "$sha"; then :; else echo "BAD: $f"; bad=1; fi
+    done < "$tmp/v"
+  done
+  [ "$bad" = 0 ] || die "some files do not match their checksums: delete them and run setup again"
+  echo "All installed files match."
+}
+
+cmd_mirror() {
+  drive=$first
+  [ -n "$drive" ] || die "name the destination folder, e.g. ./llm mirror /Volumes/Drive/AI"
+  mkdir -p "$drive/Models" "$drive/Engines"
+  drive=$(cd "$drive" && pwd)
+  ids=$rest
+  [ -n "$ids" ] || ids=$(cut -f1 "$tmp/files" | sort -u)
+  for id in $ids; do awk -F"$tab" -v id="$id" '$1 == id' "$tmp/files"; done | awk -F"$tab" '!s[$3 "/" $4]++' > "$tmp/m"
+  [ -s "$tmp/m" ] || die "none of '$ids' is in the catalog"
+  total=$(awk -F"$tab" '!s[$6]++ { t += $5 } END { printf "%.0f", t }' "$tmp/m")
+  echo "Mirroring $(gb "$total") of models to $drive"
+
+  # A file several builds share is stored once; its other paths are symbolic
+  # links where the file system has them (exFAT on macOS does), else left out.
+  links=
+  if ln -s x "$drive/Models/.link-test" 2>/dev/null; then links=1; fi
+  rm -f "$drive/Models/.link-test"
+  : > "$tmp/placed"
+  while IFS="$tab" read -r _ _ repo path size sha; do
+    first_path=$(awk -F"$tab" -v s="$sha" '$1 == s { print $2; exit }' "$tmp/placed")
+    if [ -n "$first_path" ]; then
+      [ -n "$links" ] || continue
+      target=$drive/Models/$repo/$path
+      [ -L "$target" ] && continue
+      mkdir -p "$(dirname "$target")"
+      rm -f "$target"
+      ln -s "$(echo "$repo/$path" | sed 's|[^/]*/|../|g; s|[^/]*$||')$first_path" "$target"
+      continue
+    fi
+    place "$drive/Models" "$repo" "$path" "$size" "$sha"
+    printf '%s\t%s\n' "$sha" "$repo/$path" >> "$tmp/placed"
+  done < "$tmp/m"
+
+  for os in mac windows; do
+    for e in splash strata; do
+      engine_line "$e" "$os" | while IFS="$tab" read -r ver url size sha; do
+        out=$drive/Engines/$e/$ver/${url##*/}
+        mkdir -p "$(dirname "$out")"
+        if [ "$(size_of "$out")" = "$size" ] && verified "$out" "$sha"; then continue; fi
+        if [ "$(size_of "$out")" != "$size" ]; then
+          if [ -n "$from" ] && [ -f "$from/Engines/$e/$ver/${url##*/}" ]; then
+            cp -X "$from/Engines/$e/$ver/${url##*/}" "$out"
+          else
+            fetch "$url" "$out"
+          fi
+        fi
+        check_sum "$out" "$sha" || die "$out does not match its checksum: delete it and run mirror again"
+      done
+    done
+  done
+
+  if git -C "$here" rev-parse --git-dir >/dev/null 2>&1; then
+    mkdir -p "$drive/local-llm"
+    git -C "$here" bundle create "$drive/local-llm/local-llm.bundle" --all >/dev/null 2>&1
+    rm -rf "$drive/local-llm/files"
+    mkdir -p "$drive/local-llm/files"
+    git -C "$here" archive HEAD | tar -x -C "$drive/local-llm/files"
+    echo "Copied this repository (its last commit and full history) to $drive/local-llm"
+  fi
+  # macOS writes ._ files beside every file it creates on exFAT and FAT.
+  for d in Models Engines local-llm; do
+    [ ! -d "$drive/$d" ] || dot_clean -m "$drive/$d" || true
+  done
+  echo "Mirror complete: $drive"
+}
+
+case $cmd in
+  list) cmd_list ;;
+  setup) cmd_setup ;;
+  serve) cmd_serve "$@" ;;
+  mirror) cmd_mirror ;;
+  verify) cmd_verify ;;
+  help|-h|--help) usage ;;
+  *) die "unknown command $cmd (./llm help lists them)" ;;
+esac

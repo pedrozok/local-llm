@@ -1,0 +1,10 @@
+# Models and engines live outside the repository; this guards against a
+# --models-dir or --data-dir pointing inside it.
+*.gguf
+*.safetensors
+*.part
+*.zip
+*.tar.gz
+engines/
+downloads/
+.DS_Store
